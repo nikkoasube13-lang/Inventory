@@ -1,0 +1,130 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    
+    // 0. Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helper Primitives ---
+    
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function getRole() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && getRole() == 'admin';
+    }
+
+    function isManager() {
+      return isSignedIn() && (getRole() == 'manager' || getRole() == 'admin');
+    }
+
+    function isStaff() {
+      return isSignedIn() && (getRole() == 'staff' || getRole() == 'manager' || getRole() == 'admin');
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // --- Validation Blueprints ---
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'role']) &&
+             data.keys().size() <= 5 &&
+             data.uid == request.auth.uid &&
+             data.email == request.auth.token.email &&
+             data.role in ['admin', 'manager', 'staff'];
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll(['name']) &&
+             data.name is string && data.name.size() > 0 && data.name.size() <= 100;
+    }
+
+    function isValidItem(data) {
+      return data.keys().hasAll(['sku', 'name', 'categoryId', 'unit', 'price', 'currentStock']) &&
+             data.sku is string && data.sku.size() <= 50 &&
+             data.name is string && data.name.size() <= 200 &&
+             data.categoryId is string &&
+             data.unit is string && data.unit.size() <= 20 &&
+             data.price is number && data.price >= 0 &&
+             data.currentStock is number && data.currentStock >= 0;
+    }
+
+    function isValidTransaction(data) {
+      return data.keys().hasAll(['itemId', 'type', 'quantity', 'performedBy', 'timestamp']) &&
+             data.itemId is string &&
+             data.type in ['IN', 'OUT', 'ADJUSTMENT'] &&
+             data.quantity is number &&
+             data.performedBy == request.auth.uid &&
+             data.timestamp == request.time;
+    }
+
+    // --- Collection Rules ---
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && isValidUser(incoming()) && (
+        // First user might need to be admin or bootstrap via email in instructions
+        // For simplicity, let anyone register but only admin can change roles
+        incoming().role == 'staff' || isAdmin()
+      );
+      allow update: if isSignedIn() && (
+        (request.auth.uid == userId && incoming().diff(existing()).affectedKeys().hasOnly(['displayName']) && isValidUser(incoming())) ||
+        (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'displayName']) && isValidUser(incoming()))
+      );
+    }
+
+    match /categories/{categoryId} {
+      allow read: if isStaff();
+      allow create, update, delete: if isManager();
+      allow create: if isValidCategory(incoming());
+      allow update: if isValidCategory(incoming());
+    }
+
+    match /items/{itemId} {
+      allow read: if isStaff();
+      allow create: if isManager() && isValidItem(incoming()) && exists(/databases/$(database)/documents/categories/$(incoming().categoryId));
+      allow update: if isStaff() && isValidItem(incoming()) && (
+        // Manager can update everything
+        isManager() ||
+        // Staff can ONLY update currentStock via transaction logic
+        (incoming().diff(existing()).affectedKeys().hasOnly(['currentStock', 'updatedAt']) && incoming().updatedAt == request.time)
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /transactions/{transactionId} {
+      allow read: if isStaff();
+      allow create: if isStaff() && isValidTransaction(incoming()) && 
+                    exists(/databases/$(database)/documents/items/$(incoming().itemId)) &&
+                    // Enforce atomicity: The item must also be updated in the same batch
+                    getAfter(/databases/$(database)/documents/items/$(incoming().itemId)).data.currentStock == 
+                    (incoming().type == 'IN' ? get(/databases/$(database)/documents/items/$(incoming().itemId)).data.currentStock + incoming().quantity :
+                     incoming().type == 'OUT' ? get(/databases/$(database)/documents/items/$(incoming().itemId)).data.currentStock - incoming().quantity :
+                     incoming().quantity);
+      // Transactions are immutable
+      allow update, delete: if false;
+    }
+  }
+}
